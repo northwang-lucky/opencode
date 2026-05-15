@@ -219,9 +219,12 @@ export const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
+    const cancelledSessions = new Set<SessionID>()
+
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
       yield* elog.info("cancel", { sessionID })
       yield* state.cancel(sessionID)
+      cancelledSessions.add(sessionID)
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -1640,7 +1643,23 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.run")(
+    // Find active user message that needs a reply
+  const activeUserID = (msgs: MessageV2.WithParts[]): MessageID | undefined => {
+    let lastUser: MessageV2.User | undefined
+    let lastAssistant: MessageV2.Assistant | undefined
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const msg = msgs[i]
+      if (!lastUser && msg.info.role === "user") lastUser = msg.info
+      if (!lastAssistant && msg.info.role === "assistant") lastAssistant = msg.info
+      if (lastUser && lastAssistant) break
+    }
+    if (!lastUser) return undefined
+    if (lastAssistant && lastUser.id < lastAssistant.id && lastAssistant.finish) return undefined
+    return lastUser.id
+  }
+
+const runLoop: (sessionID: SessionID) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.run")(
+
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         const slog = elog.with({ sessionID })
@@ -1865,7 +1884,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             Effect.ensuring(instruction.clear(handle.message.id)),
             Effect.onInterrupt(() => finalizeInterruptedAssistant),
           )
-          if (outcome === "break") break
+          if (outcome === "break") continue
           continue
         }
 
@@ -1877,7 +1896,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
     const loop: (input: LoopInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
-      return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+      const result = yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
+        if (cancelledSessions.has(input.sessionID)) return result
+        const msgs = yield* MessageV2.filterCompactedEffect(input.sessionID)
+        const pending = activeUserID(msgs)
+        if (pending) return yield* loop(input)
+        return result
     })
 
     const shell: (input: ShellInput) => Effect.Effect<MessageV2.WithParts, Session.BusyError> = Effect.fn(
